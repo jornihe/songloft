@@ -22,8 +22,9 @@ import (
 
 const (
 	// GitHub Release 版本文件 URL
-	stableVersionURL = "https://github.com/songloft-org/songloft/releases/latest/download/version.json"
-	devVersionURL    = "https://github.com/songloft-org/songloft/releases/download/dev/version.json"
+	updateReleaseBase = "https://github.com/jornihe/songloft/releases"
+	stableVersionURL  = updateReleaseBase + "/latest/download/version.json"
+	devVersionURL     = updateReleaseBase + "/download/dev/version.json"
 
 	versionTypeStable = "stable"
 	versionTypeDev    = "dev"

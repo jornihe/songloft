@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -45,6 +46,33 @@ func (h *UpgradeHandler) binaryTempPath() string {
 	return filepath.Join(h.dataDir, binaryTempName)
 }
 
+func (h *UpgradeHandler) githubProxy(override string) string {
+	if override != "" || h.configService == nil {
+		return override
+	}
+	var cfg githubProxySetting
+	_ = h.configService.GetJSON(githubProxyConfigKey, &cfg)
+	return cfg.Proxy
+}
+
+func (h *UpgradeHandler) CheckWebUpdate(w http.ResponseWriter, r *http.Request) {
+	channel := r.URL.Query().Get("channel")
+	if channel != "stable" && channel != "dev" {
+		respondError(w, http.StatusBadRequest, "无效的客户端更新通道", nil)
+		return
+	}
+	manifest, err := h.upgradeService.FetchWebVersionManifest(r.Context(), channel, h.githubProxy(""))
+	if errors.Is(err, services.ErrVersionManifestUnavailable) {
+		respondError(w, http.StatusNotFound, "客户端发布源暂无版本清单", nil)
+		return
+	}
+	if err != nil {
+		respondError(w, http.StatusBadGateway, "无法读取客户端发布清单", err)
+		return
+	}
+	respondJSON(w, http.StatusOK, manifest)
+}
+
 // GetVersions 获取可用版本信息
 // @Summary 获取可用版本信息
 // @Description 获取正式版和测试版的版本信息
@@ -64,7 +92,7 @@ func (h *UpgradeHandler) GetVersions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 从查询参数获取 GitHub 代理前缀
-	githubProxy := r.URL.Query().Get("github_proxy")
+	githubProxy := h.githubProxy(r.URL.Query().Get("github_proxy"))
 
 	// 获取正式版信息
 	stableInfo, stableErr := h.upgradeService.FetchVersionInfo("stable", githubProxy)
@@ -119,10 +147,14 @@ func (h *UpgradeHandler) CheckUpdate(w http.ResponseWriter, r *http.Request) {
 	isDocker := h.upgradeService.IsDockerEnvironment()
 
 	// 从查询参数获取 GitHub 代理前缀
-	githubProxy := r.URL.Query().Get("github_proxy")
+	githubProxy := h.githubProxy(r.URL.Query().Get("github_proxy"))
 
 	// 检查更新
 	updates, err := h.upgradeService.CheckForUpdates(githubProxy)
+	if errors.Is(err, services.ErrVersionManifestUnavailable) {
+		respondError(w, http.StatusNotFound, "后端发布源暂无版本清单", nil)
+		return
+	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "检查更新失败", err)
 		return
@@ -203,8 +235,9 @@ func (h *UpgradeHandler) StartUpgrade(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 在后台执行升级
+	githubProxy := h.githubProxy(req.GithubProxy)
 	go func() {
-		if err := h.upgradeService.UpgradeBinary(req.VersionType, req.GithubProxy); err != nil {
+		if err := h.upgradeService.UpgradeBinary(req.VersionType, githubProxy); err != nil {
 			// 升级失败，错误信息已在 UpgradeProgress 中记录
 		}
 	}()

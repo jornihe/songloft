@@ -74,7 +74,13 @@ export function buildEmbeddedWeb({ root = repoRoot, outputRoot = "clients/player
   run(process.execPath, ["scripts/prepare-build.mjs"]);
   const metadataPath = join(client, ".build/version.json");
   const buildEnv = { ...preparedEnv, SONGLOFT_BUILD_METADATA: metadataPath };
-  run("pnpm", ["exec", "rspeedy", "build", "--environment", "web"], buildEnv);
+  const updatePatch = join(root, "scripts", "patches", "embedded-web-update.patch");
+  run("git", ["apply", updatePatch]);
+  try {
+    run("pnpm", ["exec", "rspeedy", "build", "--environment", "web"], buildEnv);
+  } finally {
+    run("git", ["apply", "--reverse", updatePatch]);
+  }
   verifyWebBundle(join(client, "dist/web/main.web.bundle"));
   const copyArgs = ["scripts/copy-bundle-web.mjs", "--embedded", "--go-embed"];
   // The client's default path supports replacing legacy Flutter output. Custom

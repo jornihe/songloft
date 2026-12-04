@@ -1,7 +1,9 @@
 package services
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +16,40 @@ import (
 	"songloft/internal/models"
 	"songloft/internal/version"
 )
+
+func TestFetchVersionManifest(t *testing.T) {
+	for _, test := range []struct {
+		name, channel, path, body string
+		status                    int
+		wantMissing               bool
+	}{
+		{"stable", "stable", "/latest/download/version.json", `{"version":"2.13.14"}`, http.StatusOK, false},
+		{"development", "dev", "/download/dev/version.json", `{"version":"dev"}`, http.StatusOK, false},
+		{"unpublished", "stable", "/latest/download/version.json", "", http.StatusNotFound, true},
+		{"upstream failure", "stable", "/latest/download/version.json", "", http.StatusBadGateway, false},
+		{"malformed", "stable", "/latest/download/version.json", "<html>", http.StatusOK, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != test.path {
+					t.Errorf("request path = %q; want %q", r.URL.Path, test.path)
+				}
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+
+			manifest, err := NewUpgradeService().fetchVersionManifest(context.Background(), server.URL, test.channel, "")
+			if test.status == http.StatusOK && test.name != "malformed" {
+				if err != nil || string(manifest) != test.body {
+					t.Fatalf("manifest = %q, %v; want %q", manifest, err, test.body)
+				}
+			} else if err == nil || errors.Is(err, ErrVersionManifestUnavailable) != test.wantMissing {
+				t.Fatalf("unexpected manifest error: %v", err)
+			}
+		})
+	}
+}
 
 func TestUpgradePlatformSuffix(t *testing.T) {
 	for arch, suffix := range map[string]string{"amd64": "amd64", "arm64": "arm64", "arm": "armv7"} {

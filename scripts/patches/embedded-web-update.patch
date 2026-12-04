@@ -1,0 +1,131 @@
+diff --git a/src/features/settings/api/settings-api.ts b/src/features/settings/api/settings-api.ts
+index baad3c7..c1c1d1c 100644
+--- a/src/features/settings/api/settings-api.ts
++++ b/src/features/settings/api/settings-api.ts
+@@ -76,7 +76,7 @@ export class SettingsApi {
+   }
+ 
+   async checkUpgrade(): Promise<UpgradeCheck> {
+-    const res = await this.client.get<unknown>(`${apiPrefix}/upgrade/check`)
++    const res = await this.client.get<unknown>(`${apiPrefix}/upgrade/check`, { receiveTimeoutMs: 28_000 })
+     return parseUpgradeCheck(res.data)
+   }
+ 
+diff --git a/src/features/settings/widgets/ClientUpdateSection.tsx b/src/features/settings/widgets/ClientUpdateSection.tsx
+index 98b3349..987f48c 100644
+--- a/src/features/settings/widgets/ClientUpdateSection.tsx
++++ b/src/features/settings/widgets/ClientUpdateSection.tsx
+@@ -1,9 +1,12 @@
+ import { useEffect, useState } from '@lynx-js/react'
+ import { useTranslation } from 'react-i18next'
+-import { appConfig } from '../../../core/config/app-config.js'
++import { apiPrefix, appConfig } from '../../../core/config/app-config.js'
++import { getSharedApiBundle } from '../../../core/network/api-client.js'
++import { ApiError } from '../../../core/network/http-client.js'
+ import { updateIdentity } from '../../../core/updater/client-updates.js'
+ import { nativeUpdateMetadataAvailable, nativeUpdaterAvailable } from '../../../core/updater/native-updater.js'
+-import { releaseAsset, releasePage, withGithubProxy } from '../../../core/updater/release-resolver.js'
++import { compareRelease, RELEASE_REPOSITORY, releaseAsset, releasePage, withGithubProxy } from '../../../core/updater/release-resolver.js'
++import { parseReleaseManifest, type ReleaseManifest } from '../../../core/updater/update-contract.js'
+ import { cancelClientBundle, checkClientRelease, downloadClientBundle, refreshUpdateSession, restoreClientBuiltin, updateSession } from '../../../core/updater/update-session.js'
+ import { automaticUpdatePolicy } from '../../../core/updater/automatic-update-policy.js'
+ import { getPlatformTarget } from '../../../native/platform-target.js'
+@@ -30,7 +33,59 @@ function reasonKey(reason: string): string {
+ 
+ /** Shared manual/automatic update state; prepared bundles activate on the next cold launch. */
+ export function ClientUpdateSection() {
+-  return desktopConfig() ? <DesktopUpdateSection /> : <SharedClientUpdateSection />
++  if (desktopConfig()) return <DesktopUpdateSection />
++  return isWebPlatform() && appConfig.isEmbedded ? <EmbeddedWebUpdateSection /> : <SharedClientUpdateSection />
++}
++
++function EmbeddedWebUpdateSection() {
++  const { t } = useTranslation()
++  const identity = updateIdentity(null)
++  const page = releasePage(identity.channel)
++  const [checking, setChecking] = useState(false)
++  const [manifest, setManifest] = useState<ReleaseManifest | null>(null)
++  const [error, setError] = useState<string | null>(null)
++  const comparison = manifest ? compareRelease(identity, manifest) : null
++  const packageName = 'songloft-lynx-web-embedded.tar.gz'
++
++  const check = async () => {
++    if (checking || identity.channel === 'preview') return
++    setChecking(true)
++    setError(null)
++    setManifest(null)
++    try {
++      const response = await getSharedApiBundle().client.get<unknown>(
++        `${apiPrefix}/upgrade/web-client?channel=${identity.channel}`, { receiveTimeoutMs: 28_000 },
++      )
++      let result: ReleaseManifest
++      try { result = parseReleaseManifest(response.data) } catch { throw new Error('invalid_release') }
++      if (result.channel !== identity.channel) throw new Error('invalid_release')
++      if (!result.assets.some(asset => asset.name === packageName)) throw new Error('release_missing_asset')
++      setManifest(result)
++    } catch (failure) {
++      setError(failure instanceof ApiError && failure.status === 404 ? 'release_unpublished'
++        : errorKey(failure instanceof Error ? failure.message : 'failed'))
++    } finally {
++      setChecking(false)
++    }
++  }
++
++  const packageURL = manifest && comparison === 'newer'
++    ? `${RELEASE_REPOSITORY}/releases/download/${manifest.release_tag}/${packageName}` : page
++  return (
++    <SettingsSection title={t('clientUpdate.title')}>
++      <SettingsRow title={t('clientUpdate.bundleVersion')} subtitle={`${identity.version} · ${identity.git_commit} · ${identity.build_time}`} />
++      <SettingsRow title={t('clientUpdate.channel')} subtitle={identity.channel === 'dev' ? t('clientUpdate.dev')
++        : identity.channel === 'stable' ? t('clientUpdate.stable') : t('clientUpdate.unsupported')} />
++      <SettingsRow icon='refresh' title={checking ? t('clientUpdate.checking') : t('clientUpdate.check')}
++        disabled={checking || !page} onTap={() => { void check() }} testId='client-update-check' />
++      {error ? <text className='client-update__error' data-testid='client-update-error'>{t(`clientUpdate.errors.${error}`)}</text> : null}
++      {manifest ? <SettingsRow testId='client-update-result'
++        title={comparison === 'newer' ? t('clientUpdate.available') : comparison === 'current' ? t('clientUpdate.current') : t('clientUpdate.unknown')}
++        subtitle={`${manifest.version} · ${manifest.git_commit} · ${manifest.build_time}`} /> : null}
++      {packageURL ? <SettingsRow icon='link' title={t('clientUpdate.webPackage')} subtitle={t('clientUpdate.webDeploy')}
++        onTap={() => openURL(packageURL)} testId='client-update-package' /> : null}
++    </SettingsSection>
++  )
+ }
+ function SharedClientUpdateSection() {
+   const { t } = useTranslation()
+diff --git a/src/features/settings/widgets/UpgradeSection.tsx b/src/features/settings/widgets/UpgradeSection.tsx
+index 3ed4380..c9eb5b5 100644
+--- a/src/features/settings/widgets/UpgradeSection.tsx
++++ b/src/features/settings/widgets/UpgradeSection.tsx
+@@ -45,12 +45,18 @@ export function UpgradeSection() {
+   const [error, setError] = useState<string | null>(null)
+   const startPending = useRef(false)
+ 
+-  useEffect(() => {
++  const checkForUpdate = () => {
++    setChecking(true)
++    setError(null)
+     void getSettingsApi()
+       .checkUpgrade()
+       .then(setCheckResult)
+       .catch(e => setError(String(e instanceof Error ? e.message : e)))
+       .finally(() => setChecking(false))
++  }
++
++  useEffect(() => {
++    checkForUpdate()
+   }, [])
+ 
+   /**
+@@ -124,7 +130,12 @@ export function UpgradeSection() {
+       {checking ? (
+         <text className='upgrade-page__state'>{t('upgrade.checking')}</text>
+       ) : error && !checkResult ? (
+-        <text className='upgrade-page__state upgrade-page__state--error'>{error}</text>
++        <view className='upgrade-page__section'>
++          <text className='upgrade-page__state upgrade-page__state--error'>{error}</text>
++          <view className='upgrade-page__btn' bindtap={checkForUpdate} data-testid='upgrade-retry'>
++            <text className='upgrade-page__btn-text'>{t('common.retry')}</text>
++          </view>
++        </view>
+       ) : checkResult && !checkResult.isDocker ? (
+         <text className='upgrade-page__state'>{t('upgrade.dockerOnly')}</text>
+       ) : checkResult && !checkResult.hasUpdate && !upgrading ? (

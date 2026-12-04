@@ -858,9 +858,6 @@ jobs:
           go clean -cache -testcache
           df -h /
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -1475,8 +1472,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-        if: matrix.target == 'android'
       - uses: actions/download-artifact@v4
         with:
           name: shared-lynx-bundle-source

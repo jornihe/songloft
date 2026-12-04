@@ -4,6 +4,7 @@ import (
 	"context"
 	"debug/elf"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -21,9 +22,8 @@ import (
 )
 
 const (
-	// GitHub Release 版本文件 URL
-	stableVersionURL = "https://github.com/songloft-org/songloft/releases/latest/download/version.json"
-	devVersionURL    = "https://github.com/songloft-org/songloft/releases/download/dev/version.json"
+	webReleaseBase         = "https://github.com/songloft-org/songloft-player-lynx/releases"
+	maxVersionManifestSize = 128 << 10
 
 	versionTypeStable = "stable"
 	versionTypeDev    = "dev"
@@ -36,6 +36,22 @@ const (
 	binaryBackup = "/app/data/songloft.backup"
 	binaryTemp   = "/app/data/songloft.new"
 )
+
+// Can be set at build time to preserve an existing deployment's update source.
+var updateReleaseBase = "https://github.com/jornihe/songloft/releases"
+
+var ErrVersionManifestUnavailable = errors.New("release has no version manifest")
+
+func versionManifestURL(base, channel string) (string, error) {
+	switch channel {
+	case versionTypeStable:
+		return base + "/latest/download/version.json", nil
+	case versionTypeDev:
+		return base + "/download/dev/version.json", nil
+	default:
+		return "", fmt.Errorf("invalid version type: %s", channel)
+	}
+}
 
 // UpgradeService 升级服务
 type UpgradeService struct {
@@ -65,35 +81,51 @@ func (s *UpgradeService) IsDockerEnvironment() bool {
 // FetchVersionInfo 获取指定版本的信息
 // proxyPrefix 为 GitHub 代理前缀，为空则直连；代理请求失败时自动降级直连重试一次
 func (s *UpgradeService) FetchVersionInfo(versionType string, proxyPrefix string) (*models.RemoteVersionInfo, error) {
-	var rawURL string
-	switch versionType {
-	case versionTypeStable:
-		rawURL = stableVersionURL
-	case versionTypeDev:
-		rawURL = devVersionURL
-	default:
-		return nil, fmt.Errorf("invalid version type: %s", versionType)
-	}
-
-	// 检查更新只拉取很小的 version.json，用独立的短超时避免网络不通时长时间转圈
-	// （下载二进制的 DownloadBinary 仍复用 httpClient 的 10 分钟超时）
-	resp, err := httputil.GetWithGithubProxyFallback(context.Background(), s.httpClient, rawURL, proxyPrefix,
-		httputil.GithubGetOptions{AttemptTimeout: 12 * time.Second})
+	body, err := s.fetchVersionManifest(context.Background(), updateReleaseBase, versionType, proxyPrefix)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch version info: %w", err)
+		return nil, err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to fetch version info: status code %d", resp.StatusCode)
-	}
-
 	var versionInfo models.RemoteVersionInfo
-	if err := json.NewDecoder(resp.Body).Decode(&versionInfo); err != nil {
+	if err := json.Unmarshal(body, &versionInfo); err != nil {
 		return nil, fmt.Errorf("failed to decode version info: %w", err)
 	}
-
+	if strings.TrimSpace(versionInfo.Version) == "" {
+		return nil, errors.New("release manifest is missing a version")
+	}
 	return &versionInfo, nil
+}
+
+// FetchWebVersionManifest fetches the Web download metadata directly from the
+// Lynx release asset, avoiding the rate-limited GitHub REST API.
+func (s *UpgradeService) FetchWebVersionManifest(ctx context.Context, channel, proxyPrefix string) (json.RawMessage, error) {
+	return s.fetchVersionManifest(ctx, webReleaseBase, channel, proxyPrefix)
+}
+
+func (s *UpgradeService) fetchVersionManifest(ctx context.Context, base, channel, proxyPrefix string) (json.RawMessage, error) {
+	rawURL, err := versionManifestURL(base, channel)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := httputil.GetWithGithubProxyFallback(ctx, s.httpClient, rawURL, proxyPrefix,
+		httputil.GithubGetOptions{AttemptTimeout: 12 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch version manifest: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, ErrVersionManifestUnavailable
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("failed to fetch version manifest: status code %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxVersionManifestSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read version manifest: %w", err)
+	}
+	if len(body) > maxVersionManifestSize || !json.Valid(body) {
+		return nil, errors.New("invalid release manifest")
+	}
+	return body, nil
 }
 
 // normalizeVersion 去掉版本号前缀 "v"，方便比较
